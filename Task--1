@@ -1,0 +1,162 @@
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import matplotlib.gridspec as gridspec
+import warnings
+warnings.filterwarnings("ignore")
+
+from sklearn.model_selection import train_test_split, StratifiedKFold, cross_val_score
+from sklearn.preprocessing import StandardScaler, LabelEncoder
+from sklearn.linear_model import LogisticRegression
+from sklearn.tree import DecisionTreeClassifier
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import (
+    classification_report, confusion_matrix,
+    roc_auc_score, roc_curve,
+    f1_score, precision_score, recall_score, accuracy_score
+)
+from sklearn.pipeline import Pipeline
+from sklearn.impute import SimpleImputer
+
+def generate_credit_dataset(n_samples=5000, random_state=42):
+    np.random.seed(random_state)
+    n = n_samples
+    age = np.random.randint(21, 70, n)
+    employment_length = np.clip(np.random.exponential(5, n), 0, 40).astype(int)
+    annual_income = np.random.lognormal(mean=10.8, sigma=0.6, size=n).round(2)
+    monthly_debt = (annual_income / 12 * np.random.uniform(0.05, 0.6, n)).round(2)
+    debt_to_income = (monthly_debt / (annual_income / 12)).round(4)
+    credit_score = np.clip(np.random.normal(650, 80, n), 300, 850).astype(int)
+    num_credit_lines = np.random.randint(1, 20, n)
+    credit_history_yrs = np.clip(np.random.exponential(8, n), 0, 40).round(1)
+    num_late_payments = np.random.poisson(1.5, n)
+    num_defaults = np.random.poisson(0.3, n)
+    loan_amount = np.random.lognormal(mean=9.5, sigma=0.8, size=n).round(2)
+    loan_term_months = np.random.choice([12, 24, 36, 48, 60, 72], n)
+    interest_rate = np.clip(np.random.normal(12, 5, n), 3, 30).round(2)
+    loan_purpose = np.random.choice(["home","auto","education","medical","personal","business"], n)
+    num_bank_accounts = np.random.randint(1, 6, n)
+    savings_balance = np.random.lognormal(mean=8.5, sigma=1.2, size=n).round(2)
+    has_mortgage = np.random.choice([0,1], n, p=[0.55,0.45])
+    payment_to_income = (loan_amount / loan_term_months / (annual_income / 12)).round(4)
+    savings_to_debt = (savings_balance / (monthly_debt + 1)).round(4)
+    utilisation_rate = np.clip(np.random.beta(2,5,n),0,1).round(4)
+
+    credit_score_norm = (credit_score - 300)/550
+    score = (
+        0.30*credit_score_norm - 0.20*debt_to_income
+        -0.15*(num_late_payments/10) -0.15*(num_defaults/5)
+        +0.10*(savings_to_debt/savings_to_debt.max())
+        -0.10*utilisation_rate + np.random.normal(0,0.05,n)
+    )
+    threshold = np.percentile(score,30)
+    creditworthy = (score > threshold).astype(int)
+
+    df = pd.DataFrame({
+        "age":age,"employment_length":employment_length,"annual_income":annual_income,
+        "monthly_debt":monthly_debt,"debt_to_income":debt_to_income,
+        "credit_score":credit_score,"num_credit_lines":num_credit_lines,
+        "credit_history_yrs":credit_history_yrs,"num_late_payments":num_late_payments,
+        "num_defaults":num_defaults,"loan_amount":loan_amount,
+        "loan_term_months":loan_term_months,"interest_rate":interest_rate,
+        "loan_purpose":loan_purpose,"num_bank_accounts":num_bank_accounts,
+        "savings_balance":savings_balance,"has_mortgage":has_mortgage,
+        "payment_to_income":payment_to_income,"savings_to_debt":savings_to_debt,
+        "utilisation_rate":utilisation_rate,"creditworthy":creditworthy
+    })
+
+    return df
+
+def engineer_features(df):
+    df = df.copy()
+    df["loan_purpose_enc"] = LabelEncoder().fit_transform(df["loan_purpose"])
+    df["high_dti"] = (df["debt_to_income"] > 0.40).astype(int)
+    df["has_defaults"] = (df["num_defaults"] > 0).astype(int)
+    df["multiple_late"] = (df["num_late_payments"] > 3).astype(int)
+    df["prime_credit"] = (df["credit_score"] >= 720).astype(int)
+    df["subprime_credit"] = (df["credit_score"] < 580).astype(int)
+    df["income_x_credit"] = (df["annual_income"] * df["credit_score"] / 1e6).round(4)
+    df["loan_to_income"] = (df["loan_amount"] / df["annual_income"]).round(4)
+    df["savings_cover_ratio"] = (df["savings_balance"] / (df["loan_amount"] + 1)).round(4)
+
+    # Explicitly define feature columns instead of dynamically removing
+    feature_cols = [
+        "age", "employment_length", "annual_income", "monthly_debt",
+        "debt_to_income", "credit_score", "num_credit_lines",
+        "credit_history_yrs", "num_late_payments", "num_defaults",
+        "loan_amount", "loan_term_months", "interest_rate",
+        "num_bank_accounts", "savings_balance", "has_mortgage",
+        "payment_to_income", "savings_to_debt", "utilisation_rate",
+        "loan_purpose_enc", "high_dti", "has_defaults", "multiple_late",
+        "prime_credit", "subprime_credit", "income_x_credit",
+        "loan_to_income", "savings_cover_ratio",
+    ]
+
+    return df, feature_cols
+
+def build_pipeline():
+    return Pipeline([
+        ("imputer", SimpleImputer(strategy="median")),
+        ("scaler", StandardScaler()),
+        ("clf", RandomForestClassifier(n_estimators=200, random_state=42))
+    ])
+
+def credit_band(prob):
+    if prob >= 0.85: return "AAA — Excellent"
+    if prob >= 0.70: return "AA — Very Good"
+    if prob >= 0.55: return "A — Good"
+    if prob >= 0.45: return "BBB — Acceptable"
+    if prob >= 0.30: return "BB — Watch"
+    return "B/C — High Risk"
+
+def main():
+    df = generate_credit_dataset()
+    df, feature_cols = engineer_features(df)
+
+    X = df[feature_cols]
+    y = df["creditworthy"]
+
+    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
+
+    model = build_pipeline()
+    model.fit(X_train, y_train)
+
+    print("\nENTER USER DETAILS\n")
+
+    user_data = dict(
+        age=int(input("Age: ")),
+        employment_length=int(input("Employment Length: ")),
+        annual_income=float(input("Annual Income: ")),
+        monthly_debt=float(input("Monthly Debt: ")),
+        debt_to_income=float(input("Debt to Income: ")),
+        credit_score=int(input("Credit Score: ")),
+        num_credit_lines=int(input("Credit Lines: ")),
+        credit_history_yrs=float(input("Credit History Years: ")),
+        num_late_payments=int(input("Late Payments: ")),
+        num_defaults=int(input("Defaults: ")),
+        loan_amount=float(input("Loan Amount: ")),
+        loan_term_months=int(input("Loan Term: ")),
+        interest_rate=float(input("Interest Rate: ")),
+        loan_purpose=input("Loan Purpose: "),
+        num_bank_accounts=int(input("Bank Accounts: ")),
+        savings_balance=float(input("Savings: ")),
+        has_mortgage=int(input("Mortgage (1/0): ")),
+        payment_to_income=float(input("Payment/Income: ")),
+        savings_to_debt=float(input("Savings/Debt: ")),
+        utilisation_rate=float(input("Utilisation Rate: "))
+    )
+
+    user_df = pd.DataFrame([user_data])
+    user_df, _ = engineer_features(user_df)
+    X_user = user_df[feature_cols]
+
+    prob = model.predict_proba(X_user)[0][1]
+    pred = model.predict(X_user)[0]
+
+    print("\nRESULT\n")
+    print("Probability:", round(prob,4))
+    print("Decision:", "APPROVE" if pred==1 else "DECLINE")
+    print("Credit Band:", credit_band(prob))
+
+if __name__ == "__main__":
+    main()
